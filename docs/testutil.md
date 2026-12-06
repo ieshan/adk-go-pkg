@@ -110,6 +110,10 @@ llm.SetError(errors.New("rate limit exceeded"))
 // Builder pattern
 llm := testutil.NewFakeLLM(response).WithName("custom-model")
 
+// Override advertised model capabilities. The default is
+// AcceptsOutputSchemaAndTools=true.
+llm = llm.WithCapabilities(model.Capabilities{AcceptsOutputSchemaAndTools: false})
+
 // Assertions
 assert.Equal(t, 2, llm.CallCount())
 assert.NotNil(t, llm.LastCall())
@@ -306,7 +310,7 @@ resp, err := svc.Save(ctx, &artifact.SaveRequest{
     FileName:  "data.json",
     Part:      &genai.Part{Text: "{}"},
 })
-// resp.Version == 1
+// resp.Version == 0
 
 // Load with version
 loadResp, err := svc.Load(ctx, &artifact.LoadRequest{
@@ -314,7 +318,7 @@ loadResp, err := svc.Load(ctx, &artifact.LoadRequest{
     UserID:    "user-1",
     SessionID: "session-1",
     FileName:  "data.json",
-    Version:   1,
+    Version:   new(int64(0)),
 })
 
 // List artifacts
@@ -330,14 +334,16 @@ assert.Equal(t, 1, svc.LoadCount())
 ```
 
 **Features:**
-- Automatic versioning (each save increments version, starting at 1)
+- Automatic zero-based versioning (each save increments max(existing)+1, starting at 0)
+- Persists custom metadata with values converted to strings, matching `artifact.Service`
 - Supports user-scoped artifacts (filenames starting with "user:")
 - Validates requests like the real service
 - Records Save and Load operations for assertions
 
-> **Note:** Unlike the real `artifact/file` service (which starts versioning
-> at 0), `FakeArtifactService` starts versioning at 1. The first `Save` call
-> returns `Version: 1`.
+> **Note:** `FakeArtifactService` uses the same zero-based versioning as the
+> real `artifact/file` service. A nil request version means "latest", while a
+> non-nil version selects that exact version. Deleting a version does not
+> renumber remaining versions.
 
 > **Note:** `PreloadArtifact` applies the same `user:` prefix mapping as `Save`
 > and `Load` — user-scoped filenames (prefixed with `user:`) are stored with
@@ -812,5 +818,5 @@ This allows `FakeAgent` to be passed anywhere `agent.Agent` is expected.
 ## Compatibility
 
 - **Go 1.27+** — Uses `iter.Seq2` and range-over-func
-- **ADK-Go v2.3.0+** (`google.golang.org/adk/v2`)
-- **GenAI v1.71.0** (`google.golang.org/genai`)
+- **ADK-Go v2.9.0+** (`google.golang.org/adk/v2`)
+- **GenAI v1.80.0** (`google.golang.org/genai`)

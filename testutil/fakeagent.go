@@ -700,13 +700,13 @@ func (f *FakeArtifacts) Load(ctx context.Context, name string) (*artifact.LoadRe
 }
 
 // LoadVersion implements agent.Artifacts.
-func (f *FakeArtifacts) LoadVersion(ctx context.Context, name string, version int) (*artifact.LoadResponse, error) {
+func (f *FakeArtifacts) LoadVersion(ctx context.Context, name string, version *int64) (*artifact.LoadResponse, error) {
 	return f.svc.Load(ctx, &artifact.LoadRequest{
 		AppName:   f.appName,
 		UserID:    f.userID,
 		SessionID: f.sessionID,
 		FileName:  name,
-		Version:   int64(version),
+		Version:   version,
 	})
 }
 

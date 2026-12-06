@@ -37,9 +37,9 @@ type VersionMetadata struct {
 	// this version (e.g. "file://appName/userID/sessionID/fileName/3").
 	CanonicalURI string `json:"canonicalUri"`
 
-	// CustomMetadata is reserved for caller-supplied key-value pairs. The
-	// current Service does not populate this field; it is always nil for
-	// artifacts created via Save. It is omitted from JSON when nil.
+	// CustomMetadata contains caller-supplied key-value pairs persisted with
+	// the artifact version. Values are stored as strings, as required by the
+	// artifact.Service contract.
 	CustomMetadata map[string]any `json:"customMetadata,omitempty"`
 }
 

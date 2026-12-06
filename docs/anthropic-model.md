@@ -229,9 +229,15 @@ req := &model.LLMRequest{
 }
 ```
 
-This sends `output_config: { format: "json", json_schema: { ... } }` to the
-API. For unstructured JSON, set `ResponseMIMEType: "application/json"` instead
-(sends `output_config: { format: "json" }`).
+This sends `output_config: { format: { type: "json_schema", schema: { ... } } }`
+to the API. Object schemas are normalized for Anthropic structured outputs by
+adding `additionalProperties: false` and an empty `properties` object when
+those fields are absent. The root schema must be an object.
+`ResponseMIMEType: "application/json"` requires a response schema; unstructured
+JSON output is not supported by Anthropic's structured-output API.
+
+`Capabilities()` reports `AcceptsOutputSchemaAndTools=true`: Anthropic accepts
+native structured output and tools in the same request.
 
 You can also pass a pre-built schema via `ResponseJsonSchema`. The value
 can be any JSON-serializable schema type (such as `*jsonschema.Schema` from

@@ -853,5 +853,5 @@ defer resultsMgr.Close()
 ## Compatibility
 
 - **Go 1.27+** — Uses `iter.Seq2` and range-over-func
-- **ADK-Go v2.3.0+** (`google.golang.org/adk/v2`)
-- **GenAI v1.71.0** (`google.golang.org/genai`)
+- **ADK-Go v2.9.0+** (`google.golang.org/adk/v2`)
+- **GenAI v1.80.0** (`google.golang.org/genai`)

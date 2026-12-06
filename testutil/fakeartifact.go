@@ -21,14 +21,23 @@ type artifactKey struct {
 	AppName, UserID, SessionID, FileName string
 }
 
+// fakeArtifactVersion is one stored artifact version.
+type fakeArtifactVersion struct {
+	part           *genai.Part
+	customMetadata map[string]any
+}
+
 // FakeArtifactService implements artifact.Service for testing.
 // It stores artifacts in-memory with version tracking and records Save and
 // Load calls.
 //
+// Versions are zero-based. Deleting a version does not renumber the remaining
+// versions.
+//
 // Thread-safe.
 type FakeArtifactService struct {
 	mu        sync.RWMutex
-	artifacts map[artifactKey][]*genai.Part // key -> ordered versions (index = version-1)
+	artifacts map[artifactKey]map[int64]fakeArtifactVersion // key -> version -> entry
 	saves     []*artifact.SaveRequest
 	loads     []*artifact.LoadRequest
 }
@@ -36,13 +45,14 @@ type FakeArtifactService struct {
 // NewFakeArtifactService creates a FakeArtifactService.
 func NewFakeArtifactService() *FakeArtifactService {
 	return &FakeArtifactService{
-		artifacts: make(map[artifactKey][]*genai.Part),
+		artifacts: make(map[artifactKey]map[int64]fakeArtifactVersion),
 	}
 }
 
 // PreloadArtifact adds an artifact for test setup (bypasses Save).
 // User-scoped filenames (prefixed with "user:") are stored with SessionID
-// "user", matching the behaviour of Save and Load.
+// "user", matching the behaviour of Save and Load. The first preloaded version
+// is version zero, and repeated preloads allocate max(existing)+1.
 func (f *FakeArtifactService) PreloadArtifact(appName, userID, sessionID, filename string, part *genai.Part) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -50,7 +60,40 @@ func (f *FakeArtifactService) PreloadArtifact(appName, userID, sessionID, filena
 		sessionID = "user"
 	}
 	key := artifactKey{AppName: appName, UserID: userID, SessionID: sessionID, FileName: filename}
-	f.artifacts[key] = append(f.artifacts[key], part)
+	versions := f.artifacts[key]
+	if versions == nil {
+		versions = make(map[int64]fakeArtifactVersion)
+		f.artifacts[key] = versions
+	}
+	versions[nextArtifactVersion(versions)] = fakeArtifactVersion{
+		part:           part,
+		customMetadata: make(map[string]any),
+	}
+}
+
+// nextArtifactVersion returns the next zero-based version. Versions are never
+// reused after deletion, so the next version is max(existing)+1 even when the
+// existing versions contain gaps.
+func nextArtifactVersion(versions map[int64]fakeArtifactVersion) int64 {
+	latest := int64(-1)
+	for version := range versions {
+		if version > latest {
+			latest = version
+		}
+	}
+	return latest + 1
+}
+
+// latestArtifactVersion returns the highest version in a non-empty version
+// map.
+func latestArtifactVersion(versions map[int64]fakeArtifactVersion) int64 {
+	latest := int64(-1)
+	for version := range versions {
+		if version > latest {
+			latest = version
+		}
+	}
+	return latest
 }
 
 // Save implements artifact.Service.
@@ -71,8 +114,16 @@ func (f *FakeArtifactService) Save(ctx context.Context, req *artifact.SaveReques
 
 	key := artifactKey{AppName: req.AppName, UserID: req.UserID, SessionID: sessionID, FileName: req.FileName}
 	versions := f.artifacts[key]
-	nextVersion := int64(len(versions) + 1)
-	f.artifacts[key] = append(versions, req.Part)
+	if versions == nil {
+		versions = make(map[int64]fakeArtifactVersion)
+		f.artifacts[key] = versions
+	}
+	customMetadata := make(map[string]any, len(req.CustomMetadata))
+	for key, value := range req.CustomMetadata {
+		customMetadata[key] = fmt.Sprint(value)
+	}
+	nextVersion := nextArtifactVersion(versions)
+	versions[nextVersion] = fakeArtifactVersion{part: req.Part, customMetadata: customMetadata}
 
 	return &artifact.SaveResponse{Version: nextVersion}, nil
 }
@@ -99,16 +150,15 @@ func (f *FakeArtifactService) Load(ctx context.Context, req *artifact.LoadReques
 		return nil, fmt.Errorf("artifact not found: %w", fs.ErrNotExist)
 	}
 
-	if req.Version > 0 {
-		idx := int(req.Version) - 1
-		if idx < 0 || idx >= len(versions) {
+	if req.Version != nil {
+		entry, ok := versions[*req.Version]
+		if !ok {
 			return nil, fmt.Errorf("artifact version not found: %w", fs.ErrNotExist)
 		}
-		return &artifact.LoadResponse{Part: versions[idx]}, nil
+		return &artifact.LoadResponse{Part: entry.part}, nil
 	}
 
-	// Return the latest version.
-	return &artifact.LoadResponse{Part: versions[len(versions)-1]}, nil
+	return &artifact.LoadResponse{Part: versions[latestArtifactVersion(versions)].part}, nil
 }
 
 // Delete implements artifact.Service.
@@ -127,10 +177,13 @@ func (f *FakeArtifactService) Delete(ctx context.Context, req *artifact.DeleteRe
 
 	key := artifactKey{AppName: req.AppName, UserID: req.UserID, SessionID: sessionID, FileName: req.FileName}
 
-	if req.Version != 0 {
-		idx := int(req.Version) - 1
-		if versions, ok := f.artifacts[key]; ok && idx >= 0 && idx < len(versions) {
-			f.artifacts[key] = append(versions[:idx], versions[idx+1:]...)
+	if req.Version != nil {
+		versions, ok := f.artifacts[key]
+		if ok {
+			delete(versions, *req.Version)
+			if len(versions) == 0 {
+				delete(f.artifacts, key)
+			}
 		}
 		return nil
 	}
@@ -192,10 +245,11 @@ func (f *FakeArtifactService) Versions(ctx context.Context, req *artifact.Versio
 		return nil, fmt.Errorf("artifact not found: %w", fs.ErrNotExist)
 	}
 
-	versionNums := make([]int64, len(versions))
-	for i := range versions {
-		versionNums[i] = int64(i + 1)
+	versionNums := make([]int64, 0, len(versions))
+	for version := range versions {
+		versionNums = append(versionNums, version)
 	}
+	sort.Slice(versionNums, func(i, j int) bool { return versionNums[i] < versionNums[j] })
 
 	return &artifact.VersionsResponse{Versions: versionNums}, nil
 }
@@ -221,28 +275,30 @@ func (f *FakeArtifactService) GetArtifactVersion(ctx context.Context, req *artif
 	}
 
 	var version int64
-	var part *genai.Part
-	if req.Version > 0 {
-		idx := int(req.Version) - 1
-		if idx < 0 || idx >= len(versions) {
-			return nil, fmt.Errorf("artifact version not found: %w", fs.ErrNotExist)
-		}
-		version = req.Version
-		part = versions[idx]
+	if req.Version != nil {
+		version = *req.Version
 	} else {
-		version = int64(len(versions))
-		part = versions[len(versions)-1]
+		version = latestArtifactVersion(versions)
+	}
+	entry, ok := versions[version]
+	if !ok {
+		return nil, fmt.Errorf("artifact version not found: %w", fs.ErrNotExist)
 	}
 
 	mimeType := "text/plain"
-	if part != nil && part.InlineData != nil {
-		mimeType = part.InlineData.MIMEType
+	if entry.part != nil && entry.part.InlineData != nil {
+		mimeType = entry.part.InlineData.MIMEType
+	}
+	customMetadata := make(map[string]any, len(entry.customMetadata))
+	for key, value := range entry.customMetadata {
+		customMetadata[key] = value
 	}
 
 	return &artifact.GetArtifactVersionResponse{
 		ArtifactVersion: &artifact.ArtifactVersion{
-			Version:  version,
-			MimeType: mimeType,
+			Version:        version,
+			MimeType:       mimeType,
+			CustomMetadata: customMetadata,
 		},
 	}, nil
 }

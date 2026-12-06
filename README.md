@@ -330,7 +330,7 @@ func main() {
 		UserID:    "alice",
 		SessionID: "session-1",
 		FileName:  "report.txt",
-		Version:   0, // 0 means latest
+		// Version omitted: nil means latest. Use new(int64(0)) for explicit version zero.
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -622,8 +622,8 @@ For ADK-Go native integration, use `aguiadk.BuildMCPServerToolsets` to create `m
 ## Compatibility
 
 - **Go 1.27+** — Uses `iter.Seq2` and range-over-func.
-- **ADK-Go v2.3.0+** (`google.golang.org/adk/v2`) — Required for Agent Skills support
-- **GenAI v1.71.0** (`google.golang.org/genai`)
+- **ADK-Go v2.9.0+** (`google.golang.org/adk/v2`) — Required for model capabilities and pointer-based artifact versions
+- **GenAI v1.80.0** (`google.golang.org/genai`)
 
 ## Recent Changes
 
@@ -636,6 +636,7 @@ For ADK-Go native integration, use `aguiadk.BuildMCPServerToolsets` to create `m
 - **Agent Skills Config**: Skillset support in config loader. Define skills in YAML/JSON with filesystem sources, preload optimization, and specific skill loading (wildcard or filtered by name).
 - **OpenAI Model Provider**: Supports genai `FunctionResponse.Parts` structure for function calling.
 - **AG-UI MCP Support**: MCP (Model Context Protocol) integration for AG-UI agents. `MCPMiddleware` injects MCP server tools and executes them server-side in an agentic loop. `MCPAppsMiddleware` handles UI-enabled tools (SEP-1865) and proxied MCP requests from frontends. `aguiadk.BuildMCPServerToolsets` bridges MCP servers to ADK-Go's native `mcptoolset`. See [docs/agui-mcp.md](docs/agui-mcp.md).
+- **ADK v2.9 Compatibility**: Model providers implement `Capabilities()`, artifact versions use pointer-based nil-or-explicit semantics, and per-version deletion is supported. `FakeArtifactService` now uses zero-based versions matching the real service.
 - **File Artifact Service**: `GetArtifactVersion` method for metadata retrieval without loading full content.
 
 ## Dependencies

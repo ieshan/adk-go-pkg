@@ -2,8 +2,10 @@ package anthropic
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/google/jsonschema-go/jsonschema"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
@@ -311,7 +313,7 @@ func TestContentsToMessages_ThinkingBlock(t *testing.T) {
 }
 
 // TestBuildMessageRequest_ResponseJsonSchema verifies that ResponseJsonSchema
-// maps to output_config.json_schema.
+// maps to output_config.format.schema.
 func TestBuildMessageRequest_ResponseJsonSchema(t *testing.T) {
 	req := &model.LLMRequest{
 		Contents: []*genai.Content{
@@ -333,11 +335,14 @@ func TestBuildMessageRequest_ResponseJsonSchema(t *testing.T) {
 	if msgReq.OutputConfig == nil {
 		t.Fatal("got nil OutputConfig, want non-nil")
 	}
-	if msgReq.OutputConfig.Format != "json" {
-		t.Errorf("format: got %q, want %q", msgReq.OutputConfig.Format, "json")
+	if msgReq.OutputConfig.Format == nil {
+		t.Fatal("got nil OutputConfig.Format, want non-nil")
 	}
-	if msgReq.OutputConfig.JSONSchema == nil {
-		t.Errorf("got nil JSONSchema, want non-nil")
+	if msgReq.OutputConfig.Format.Type != "json_schema" {
+		t.Errorf("format type: got %q, want %q", msgReq.OutputConfig.Format.Type, "json_schema")
+	}
+	if msgReq.OutputConfig.Format.Schema == nil {
+		t.Errorf("got nil schema, want non-nil")
 	}
 }
 
@@ -366,10 +371,13 @@ func TestBuildMessageRequest_ResponseJsonSchemaFromStruct(t *testing.T) {
 	if msgReq.OutputConfig == nil {
 		t.Fatal("got nil OutputConfig, want non-nil")
 	}
-	if msgReq.OutputConfig.Format != "json" {
-		t.Errorf("format: got %q, want %q", msgReq.OutputConfig.Format, "json")
+	if msgReq.OutputConfig.Format == nil {
+		t.Fatal("got nil OutputConfig.Format, want non-nil")
 	}
-	s := msgReq.OutputConfig.JSONSchema
+	if msgReq.OutputConfig.Format.Type != "json_schema" {
+		t.Errorf("format type: got %q, want %q", msgReq.OutputConfig.Format.Type, "json_schema")
+	}
+	s := msgReq.OutputConfig.Format.Schema
 	if s["type"] != "object" {
 		t.Errorf("type: got %v, want %q", s["type"], "object")
 	}
@@ -628,4 +636,120 @@ func FuzzContentsToMessages(f *testing.F) {
 		}
 		_ = msgs
 	})
+}
+
+// TestBuildMessageRequest_OutputSchemaNormalizedWireFormat verifies the
+// Anthropic structured-output envelope and schema normalization required by
+// the API.
+func TestBuildMessageRequest_OutputSchemaNormalizedWireFormat(t *testing.T) {
+	input := map[string]any{
+		"properties": map[string]any{
+			"name": map[string]any{"type": "STRING"},
+			"address": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"city": map[string]any{"type": "STRING"},
+				},
+			},
+		},
+	}
+	inputCopy := map[string]any{
+		"properties": map[string]any{
+			"name": map[string]any{"type": "STRING"},
+			"address": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"city": map[string]any{"type": "STRING"},
+				},
+			},
+		},
+	}
+	req := &model.LLMRequest{
+		Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "Extract"}}}},
+		Config:   &genai.GenerateContentConfig{ResponseJsonSchema: input},
+	}
+	msgReq, err := buildMessageRequest(req, "claude-opus-4", false, nil)
+	if err != nil {
+		t.Fatalf("buildMessageRequest() error = %v", err)
+	}
+	raw, err := json.Marshal(msgReq.OutputConfig)
+	if err != nil {
+		t.Fatalf("marshal OutputConfig: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal OutputConfig: %v", err)
+	}
+	want := map[string]any{
+		"format": map[string]any{
+			"type": "json_schema",
+			"schema": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"name": map[string]any{"type": "string"},
+					"address": map[string]any{
+						"type":                 "object",
+						"additionalProperties": false,
+						"properties": map[string]any{
+							"city": map[string]any{"type": "string"},
+						},
+					},
+				},
+			},
+		},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("output_config diff (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(inputCopy, input); diff != "" {
+		t.Errorf("caller schema mutation diff (-want +got):\n%s", diff)
+	}
+}
+
+// TestBuildMessageRequest_OutputConfigValidation verifies invalid structured
+// output configurations fail locally instead of producing an invalid request.
+func TestBuildMessageRequest_OutputConfigValidation(t *testing.T) {
+	objectSchema := map[string]any{"type": "object"}
+	for _, tc := range []struct {
+		name   string
+		config *genai.GenerateContentConfig
+	}{
+		{
+			name: "both schema fields",
+			config: &genai.GenerateContentConfig{
+				ResponseSchema:     &genai.Schema{Type: genai.TypeObject},
+				ResponseJsonSchema: objectSchema,
+			},
+		},
+		{
+			name:   "json mime without schema",
+			config: &genai.GenerateContentConfig{ResponseMIMEType: "application/json"},
+		},
+		{
+			name:   "unsupported mime",
+			config: &genai.GenerateContentConfig{ResponseMIMEType: "image/png"},
+		},
+		{
+			name: "text mime with schema",
+			config: &genai.GenerateContentConfig{
+				ResponseMIMEType:   "text/plain",
+				ResponseJsonSchema: objectSchema,
+			},
+		},
+		{
+			name:   "non-object root schema",
+			config: &genai.GenerateContentConfig{ResponseJsonSchema: map[string]any{"type": "array"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &model.LLMRequest{
+				Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "Extract"}}}},
+				Config:   tc.config,
+			}
+			if _, err := buildMessageRequest(req, "claude-opus-4", false, nil); !errors.Is(err, ErrInvalidConfig) {
+				t.Errorf("buildMessageRequest() error = %v, want ErrInvalidConfig", err)
+			}
+		})
+	}
 }

@@ -38,8 +38,11 @@ User-scoped artifacts (filenames prefixed with `user:`):
 ```
 
 Version numbering starts at 0. Each `Save` assigns the next version as
-`max(existing) + 1`. `Delete` removes all versions of an artifact (it
-ignores the `Version` field in the request).
+`max(existing) + 1`; versions are never renumbered or reused after deletion.
+A nil `Version` in `Load` or `GetArtifactVersion` means "latest", while a
+non-nil version selects that exact version (including explicit version 0).
+`Delete` removes all versions when `Version` is nil and only the selected
+version when it is non-nil.
 
 > **Note:** `AppName` is not part of the on-disk path. It is only used when
 > constructing the `CanonicalURI` returned in version metadata. Two saves
@@ -122,10 +125,11 @@ fmt.Println("saved version:", resp.Version) // 0
 > `max(existing) + 1`, starting at 0 for the first save. The `Version`
 > returned in the response reflects the actual assigned version.
 
-> **Note:** `CustomMetadata` is always `nil` via the public `Save` API. The
-> field exists in the request type for interface compatibility, but its value
-> is not stored on disk. The `metadata.json` sidecar's `customMetadata` key
-> is therefore always absent (`omitempty`).
+> **Note:** `CustomMetadata` values are converted to strings before being
+> stored, as required by the `artifact.Service` contract. For example,
+> `map[string]any{"version": 42}` is returned as `{"version": "42"}` from
+> `GetArtifactVersion`. The returned metadata map is non-nil even when no
+> custom metadata was saved.
 
 ### Save a Binary Artifact
 
@@ -152,18 +156,17 @@ resp, err := svc.Save(ctx, &artifact.SaveRequest{
 
 ### Load an Artifact
 
-> **Note:** `Version: 0` in Load always resolves to "latest". Delete ignores the `Version` field and removes all versions of the artifact.
-> The first saved artifact is version 0. When only one version exists, both "latest"
-> and "specific version 0" resolve to the same content.
+> **Note:** A nil `Version` in `Load` resolves to "latest". An explicit
+> non-nil zero selects the first version. `Delete` removes all versions only
+> when its `Version` is nil; a non-nil version deletes just that version.
 
 ```go
-// Load latest version (Version: 0 means latest)
+// Load latest version (omit Version, or leave it nil)
 loadResp, err := svc.Load(ctx, &artifact.LoadRequest{
     AppName:   "myapp",
     UserID:    "alice",
     SessionID: "session-1",
     FileName:  "report.txt",
-    Version:   0,
 })
 if err != nil {
     log.Fatal(err)
@@ -176,7 +179,7 @@ loadResp, err = svc.Load(ctx, &artifact.LoadRequest{
     UserID:    "alice",
     SessionID: "session-1",
     FileName:  "report.txt",
-    Version:   2,
+    Version:   new(int64(2)),
 })
 ```
 
@@ -223,13 +226,12 @@ for _, v := range versResp.Versions {
 Retrieve metadata for a specific artifact version without loading the full content:
 
 ```go
-// Get latest version metadata (Version: 0 means latest)
+// Get latest version metadata (omit Version, or leave it nil)
 versionResp, err := svc.GetArtifactVersion(ctx, &artifact.GetArtifactVersionRequest{
     AppName:   "myapp",
     UserID:    "alice",
     SessionID: "session-1",
     FileName:  "report.txt",
-    Version:   0,
 })
 if err != nil {
     log.Fatal(err)
@@ -246,7 +248,28 @@ versionResp, err = svc.GetArtifactVersion(ctx, &artifact.GetArtifactVersionReque
     UserID:    "alice",
     SessionID: "session-1",
     FileName:  "report.txt",
-    Version:   2,
+    Version:   new(int64(2)),
+})
+```
+
+### Delete Artifact Versions
+
+```go
+// Delete only version 0. Other versions remain and are not renumbered.
+err = svc.Delete(ctx, &artifact.DeleteRequest{
+    AppName:   "myapp",
+    UserID:    "alice",
+    SessionID: "session-1",
+    FileName:  "report.txt",
+    Version:   new(int64(0)),
+})
+
+// Delete all versions. Omit Version, or leave it nil.
+err = svc.Delete(ctx, &artifact.DeleteRequest{
+    AppName:   "myapp",
+    UserID:    "alice",
+    SessionID: "session-1",
+    FileName:  "report.txt",
 })
 ```
 

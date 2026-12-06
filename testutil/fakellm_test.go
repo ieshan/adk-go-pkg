@@ -3,6 +3,7 @@ package testutil_test
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
 	"iter"
@@ -281,4 +282,36 @@ func collectLLMResponses(t *testing.T, seq iter.Seq2[*model.LLMResponse, error])
 		resps = append(resps, resp)
 	}
 	return resps
+}
+
+func TestFakeLLM_Capabilities(t *testing.T) {
+	t.Parallel()
+	f := testutil.NewFakeLLM()
+	if got := f.Capabilities(); !got.AcceptsOutputSchemaAndTools {
+		t.Error("Capabilities().AcceptsOutputSchemaAndTools = false, want true")
+	}
+
+	custom := model.Capabilities{AcceptsOutputSchemaAndTools: false}
+	f.WithCapabilities(custom)
+	if got := f.Capabilities(); got != custom {
+		t.Errorf("Capabilities() = %+v, want %+v", got, custom)
+	}
+}
+
+func TestFakeLLM_CapabilitiesConcurrentAccess(t *testing.T) {
+	t.Parallel()
+	f := testutil.NewFakeLLM()
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if i%2 == 0 {
+				f.WithCapabilities(model.Capabilities{AcceptsOutputSchemaAndTools: i%4 == 0})
+			} else {
+				_ = f.Capabilities()
+			}
+		}()
+	}
+	wg.Wait()
 }

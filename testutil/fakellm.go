@@ -23,12 +23,13 @@ var _ model.LLM = (*FakeLLM)(nil)
 //
 // Thread-safe.
 type FakeLLM struct {
-	mu        sync.RWMutex
-	name      string
-	responses []model.LLMResponse
-	calls     []*model.LLMRequest
-	err       error
-	callIndex int
+	mu           sync.RWMutex
+	name         string
+	capabilities model.Capabilities
+	responses    []model.LLMResponse
+	calls        []*model.LLMRequest
+	err          error
+	callIndex    int
 }
 
 // NewFakeLLM creates a FakeLLM with preconfigured responses.
@@ -38,7 +39,10 @@ func NewFakeLLM(responses ...model.LLMResponse) *FakeLLM {
 		responses = []model.LLMResponse{NewTextResponse("")}
 	}
 	return &FakeLLM{
-		name:      "fake-llm",
+		name: "fake-llm",
+		capabilities: model.Capabilities{
+			AcceptsOutputSchemaAndTools: true,
+		},
 		responses: responses,
 	}
 }
@@ -56,6 +60,23 @@ func (f *FakeLLM) Name() string {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	return f.name
+}
+
+// WithCapabilities sets the model capabilities (builder pattern). The default
+// is AcceptsOutputSchemaAndTools=true, matching the effective behavior of
+// non-Gemini models before ADK v2.9.
+func (f *FakeLLM) WithCapabilities(caps model.Capabilities) *FakeLLM {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.capabilities = caps
+	return f
+}
+
+// Capabilities implements model.LLM.
+func (f *FakeLLM) Capabilities() model.Capabilities {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.capabilities
 }
 
 // GenerateContent implements model.LLM.

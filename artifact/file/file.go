@@ -13,8 +13,10 @@
 //	{RootDir}/users/{userID}/artifacts/{fileName}/versions/{version}/
 //
 // Version numbering starts at 0. Each Save call assigns the next version as
-// max(existing) + 1. A version of 0 in a Load request is treated as "latest".
-// Delete removes all versions of an artifact (it ignores the Version field).
+// max(existing) + 1. A nil version in a Load or GetArtifactVersion request is
+// treated as "latest", while a non-nil version selects that exact version.
+// Delete removes all versions when its version is nil and only the selected
+// version otherwise.
 //
 // All filesystem access is scoped beneath an [os.Root] opened from Config.RootDir,
 // providing kernel-level path traversal protection. Callers must call Close to
@@ -265,12 +267,17 @@ func (s *Service) Save(_ context.Context, req *artifact.SaveRequest) (*artifact.
 		return nil, fmt.Errorf("save: write content: %w", err)
 	}
 
+	customMetadata := make(map[string]any, len(req.CustomMetadata))
+	for key, value := range req.CustomMetadata {
+		customMetadata[key] = fmt.Sprint(value)
+	}
 	meta := &VersionMetadata{
-		Version:      nextVersion,
-		FileName:     req.FileName,
-		MimeType:     mimeType,
-		CreateTime:   time.Now(),
-		CanonicalURI: canonicalURI(req.AppName, req.UserID, req.SessionID, req.FileName, nextVersion),
+		Version:        nextVersion,
+		FileName:       req.FileName,
+		MimeType:       mimeType,
+		CreateTime:     time.Now(),
+		CanonicalURI:   canonicalURI(req.AppName, req.UserID, req.SessionID, req.FileName, nextVersion),
+		CustomMetadata: customMetadata,
 	}
 	if err := s.writeMetadata(vDir, meta); err != nil {
 		return nil, fmt.Errorf("save: %w", err)
@@ -286,10 +293,10 @@ func canonicalURI(appName, userID, sessionID, fileName string, version int64) st
 
 // Load implements artifact.Service.
 //
-// When req.Version is 0 the latest (highest version number) is returned.
-// For any other value the exact version is returned.  An error wrapping
-// fs.ErrNotExist is returned when the artifact or the requested version does
-// not exist.
+// When req.Version is nil the latest (highest version number) is returned.
+// For any non-nil value the exact version is returned, including version zero.
+// An error wrapping fs.ErrNotExist is returned when the artifact or the
+// requested version does not exist.
 func (s *Service) Load(_ context.Context, req *artifact.LoadRequest) (*artifact.LoadResponse, error) {
 	if err := req.Validate(); err != nil {
 		return nil, fmt.Errorf("load: %w", err)
@@ -307,8 +314,7 @@ func (s *Service) Load(_ context.Context, req *artifact.LoadRequest) (*artifact.
 	versDir := s.versionsDir(req.UserID, req.SessionID, req.FileName)
 
 	var targetVersion int64
-	if req.Version == 0 {
-		// 0 means "latest"
+	if req.Version == nil {
 		latest, ok, err := s.latestVersion(versDir)
 		if err != nil {
 			return nil, fmt.Errorf("load: %w", err)
@@ -318,7 +324,7 @@ func (s *Service) Load(_ context.Context, req *artifact.LoadRequest) (*artifact.
 		}
 		targetVersion = latest
 	} else {
-		targetVersion = req.Version
+		targetVersion = *req.Version
 	}
 
 	vDir := filepath.Join(versDir, strconv.FormatInt(targetVersion, 10))
@@ -367,8 +373,11 @@ func (s *Service) Load(_ context.Context, req *artifact.LoadRequest) (*artifact.
 
 // Delete implements artifact.Service.
 //
-// Removes the entire artifact directory (all versions) for the given filename.
-// Deleting a non-existent artifact is not an error.
+// When req.Version is nil, removes the entire artifact directory (all
+// versions) for the given filename. When req.Version is non-nil, removes only
+// that version; deleting a missing version is an idempotent no-op. If the last
+// remaining version is removed, the empty artifact directory is removed too so
+// the artifact no longer appears in List.
 func (s *Service) Delete(_ context.Context, req *artifact.DeleteRequest) error {
 	if err := req.Validate(); err != nil {
 		return fmt.Errorf("delete: %w", err)
@@ -384,8 +393,25 @@ func (s *Service) Delete(_ context.Context, req *artifact.DeleteRequest) error {
 	}
 
 	dir := s.artifactDir(req.UserID, req.SessionID, req.FileName)
-	if err := s.root.RemoveAll(dir); err != nil {
-		return fmt.Errorf("delete: remove artifact dir: %w", err)
+	if req.Version == nil {
+		if err := s.root.RemoveAll(dir); err != nil {
+			return fmt.Errorf("delete: remove artifact dir: %w", err)
+		}
+		return nil
+	}
+
+	versionDir := filepath.Join(s.versionsDir(req.UserID, req.SessionID, req.FileName), strconv.FormatInt(*req.Version, 10))
+	if err := s.root.RemoveAll(versionDir); err != nil {
+		return fmt.Errorf("delete: remove artifact version dir: %w", err)
+	}
+	versions, err := s.listVersions(s.versionsDir(req.UserID, req.SessionID, req.FileName))
+	if err != nil {
+		return fmt.Errorf("delete: list remaining versions: %w", err)
+	}
+	if len(versions) == 0 {
+		if err := s.root.RemoveAll(dir); err != nil {
+			return fmt.Errorf("delete: remove empty artifact dir: %w", err)
+		}
 	}
 	return nil
 }
@@ -481,7 +507,7 @@ func (s *Service) Versions(_ context.Context, req *artifact.VersionsRequest) (*a
 
 // GetArtifactVersion implements artifact.Service.
 //
-// Returns metadata for a specific artifact version. When req.Version is 0,
+// Returns metadata for a specific artifact version. When req.Version is nil,
 // the latest version is returned. An error wrapping fs.ErrNotExist is returned
 // when the artifact or requested version does not exist.
 func (s *Service) GetArtifactVersion(_ context.Context, req *artifact.GetArtifactVersionRequest) (*artifact.GetArtifactVersionResponse, error) {
@@ -501,8 +527,7 @@ func (s *Service) GetArtifactVersion(_ context.Context, req *artifact.GetArtifac
 	versDir := s.versionsDir(req.UserID, req.SessionID, req.FileName)
 
 	var targetVersion int64
-	if req.Version == 0 {
-		// 0 means "latest"
+	if req.Version == nil {
 		latest, ok, err := s.latestVersion(versDir)
 		if err != nil {
 			return nil, fmt.Errorf("getArtifactVersion: %w", err)
@@ -512,7 +537,7 @@ func (s *Service) GetArtifactVersion(_ context.Context, req *artifact.GetArtifac
 		}
 		targetVersion = latest
 	} else {
-		targetVersion = req.Version
+		targetVersion = *req.Version
 	}
 
 	vDir := filepath.Join(versDir, strconv.FormatInt(targetVersion, 10))
@@ -524,11 +549,15 @@ func (s *Service) GetArtifactVersion(_ context.Context, req *artifact.GetArtifac
 		return nil, fmt.Errorf("getArtifactVersion: %w", err)
 	}
 
+	customMetadata := meta.CustomMetadata
+	if customMetadata == nil {
+		customMetadata = make(map[string]any)
+	}
 	return &artifact.GetArtifactVersionResponse{
 		ArtifactVersion: &artifact.ArtifactVersion{
 			Version:        meta.Version,
 			CanonicalURI:   meta.CanonicalURI,
-			CustomMetadata: meta.CustomMetadata,
+			CustomMetadata: customMetadata,
 			CreateTime:     meta.CreateTime,
 			MimeType:       meta.MimeType,
 		},

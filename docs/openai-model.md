@@ -225,6 +225,11 @@ comply with OpenAI's strict mode requirements (`additionalProperties: false`,
 all properties in `required`). The schema name comes from the schema's `title`
 field (or `"response"` when empty).
 
+`Capabilities()` reports `AcceptsOutputSchemaAndTools=true` for both supported
+APIs: first-party OpenAI Chat Completions and Responses accept native
+structured output and tools in the same request. OpenAI-compatible endpoints
+that do not implement structured outputs may need endpoint-specific handling.
+
 > **Responses API note:** The Responses path uses `text.format` (not
 > `response_format`). The schema name comes from `ResponseSchema.Title` (or
 > `"response"` when empty). `enforceStrictOpenAISchema` is applied to the

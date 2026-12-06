@@ -126,8 +126,8 @@ func TestFakeArtifacts_Delegation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Save() error = %v", err)
 	}
-	if saveResp.Version != 1 {
-		t.Errorf("Save() version = %d, want 1", saveResp.Version)
+	if saveResp.Version != 0 {
+		t.Errorf("Save() version = %d, want 0", saveResp.Version)
 	}
 
 	// List
@@ -140,7 +140,7 @@ func TestFakeArtifacts_Delegation(t *testing.T) {
 	}
 
 	// LoadVersion
-	lvResp, err := art.LoadVersion(ctx, "test.txt", 1)
+	lvResp, err := art.LoadVersion(ctx, "test.txt", new(int64(0)))
 	if err != nil {
 		t.Fatalf("LoadVersion() error = %v", err)
 	}

@@ -162,6 +162,12 @@ func (m *anthropicModel) Name() string {
 	return m.model
 }
 
+// Capabilities reports the model capabilities supported by the Anthropic
+// Messages API. Structured outputs and tools can be sent in one request.
+func (m *anthropicModel) Capabilities() model.Capabilities {
+	return model.Capabilities{AcceptsOutputSchemaAndTools: true}
+}
+
 // GenerateContent sends the request to the Anthropic Messages endpoint and
 // yields [model.LLMResponse] values. It satisfies the [model.LLM] interface.
 //

@@ -198,6 +198,9 @@ func TestHandler_RejectsTrailingGarbage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if resp == nil {
+		t.Fatal("got nil response with nil error")
+	}
 	t.Cleanup(func() { _ = resp.Body.Close() })
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("status = %d, want 400", resp.StatusCode)
@@ -227,6 +230,9 @@ func TestHandler_RunStartedDeclaresProtocolVersionOnWire(t *testing.T) {
 	resp, err := http.Post(srv.URL, "application/json", bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if resp == nil {
+		t.Fatal("got nil response with nil error")
 	}
 	t.Cleanup(func() { _ = resp.Body.Close() })
 

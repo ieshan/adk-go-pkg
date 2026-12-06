@@ -2,7 +2,9 @@ package anthropic
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/ieshan/adk-go-pkg/internal/jsonutil"
 	"google.golang.org/adk/v2/model"
@@ -56,11 +58,150 @@ type thinkingConfig struct {
 	BudgetTokens int32  `json:"budget_tokens,omitempty"`
 }
 
+// ErrInvalidConfig is returned when a GenerateContentConfig cannot be
+// represented as a valid Anthropic Messages API request.
+var ErrInvalidConfig = errors.New("anthropic: invalid generate content config")
+
 // outputConfig maps to Anthropic's output_config request field for structured
 // outputs.
 type outputConfig struct {
-	Format     string         `json:"format"`
-	JSONSchema map[string]any `json:"json_schema,omitempty"`
+	Format *outputFormat `json:"format,omitempty"`
+}
+
+// outputFormat describes the required JSON response format.
+type outputFormat struct {
+	Type   string         `json:"type"`
+	Schema map[string]any `json:"schema"`
+}
+
+// validateOutputFormatConfig validates the structured-output-related fields of
+// a GenerateContentConfig before they are translated into Anthropic's wire
+// format.
+func validateOutputFormatConfig(cfg *genai.GenerateContentConfig) error {
+	if cfg.ResponseSchema != nil && cfg.ResponseJsonSchema != nil {
+		return fmt.Errorf("%w: response schema and response JSON schema cannot both be set", ErrInvalidConfig)
+	}
+	mime := strings.ToLower(strings.TrimSpace(cfg.ResponseMIMEType))
+	switch mime {
+	case "", "text/plain", "application/json":
+	default:
+		return fmt.Errorf("%w: response MIME type %q is not supported", ErrInvalidConfig, cfg.ResponseMIMEType)
+	}
+	hasSchema := cfg.ResponseSchema != nil || cfg.ResponseJsonSchema != nil
+	if mime == "text/plain" && hasSchema {
+		return fmt.Errorf("%w: response MIME type %q cannot be combined with a response schema", ErrInvalidConfig, cfg.ResponseMIMEType)
+	}
+	if mime == "application/json" && !hasSchema {
+		return fmt.Errorf("%w: response MIME type %q requires a response schema", ErrInvalidConfig, cfg.ResponseMIMEType)
+	}
+	return nil
+}
+
+// buildOutputFormatSchema converts either supported response schema form into
+// the object schema required by Anthropic structured outputs.
+func buildOutputFormatSchema(cfg *genai.GenerateContentConfig) (map[string]any, error) {
+	var schemaMap map[string]any
+	if cfg.ResponseSchema != nil {
+		schemaMap = schemaToJSONSchema(cfg.ResponseSchema)
+	} else {
+		var err error
+		schemaMap, err = jsonutil.NormalizeSchema(cfg.ResponseJsonSchema)
+		if err != nil {
+			return nil, fmt.Errorf("anthropic: response json schema: %w", err)
+		}
+		schemaMap = cloneSchemaMap(schemaMap)
+	}
+	if len(schemaMap) == 0 {
+		return nil, fmt.Errorf("%w: response schema must be a non-empty JSON schema", ErrInvalidConfig)
+	}
+	lowercaseSchemaTypes(schemaMap)
+	if _, hasType := schemaMap["type"]; !hasType {
+		if _, hasProperties := schemaMap["properties"]; hasProperties {
+			schemaMap["type"] = "object"
+		}
+	}
+	normalizeOutputSchemaObjects(schemaMap)
+	if schemaMap["type"] != "object" {
+		return nil, fmt.Errorf("%w: Anthropic structured outputs require an object root schema", ErrInvalidConfig)
+	}
+	return schemaMap, nil
+}
+
+func cloneSchemaMap(in map[string]any) map[string]any {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = cloneJSONValue(v)
+	}
+	return out
+}
+
+func cloneJSONValue(v any) any {
+	switch value := v.(type) {
+	case map[string]any:
+		return cloneSchemaMap(value)
+	case []any:
+		out := make([]any, len(value))
+		for i, item := range value {
+			out[i] = cloneJSONValue(item)
+		}
+		return out
+	case []map[string]any:
+		out := make([]map[string]any, len(value))
+		for i, item := range value {
+			out[i] = cloneSchemaMap(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func lowercaseSchemaTypes(node any) {
+	switch value := node.(type) {
+	case map[string]any:
+		if typ, ok := value["type"].(string); ok {
+			value["type"] = strings.ToLower(typ)
+		}
+		for _, child := range value {
+			lowercaseSchemaTypes(child)
+		}
+	case []any:
+		for _, child := range value {
+			lowercaseSchemaTypes(child)
+		}
+	case []map[string]any:
+		for _, child := range value {
+			lowercaseSchemaTypes(child)
+		}
+	}
+}
+
+func normalizeOutputSchemaObjects(node any) {
+	switch value := node.(type) {
+	case map[string]any:
+		if value["type"] == "object" {
+			if _, ok := value["properties"]; !ok {
+				value["properties"] = map[string]any{}
+			}
+			if _, ok := value["additionalProperties"]; !ok {
+				value["additionalProperties"] = false
+			}
+		}
+		for _, child := range value {
+			normalizeOutputSchemaObjects(child)
+		}
+	case []any:
+		for _, child := range value {
+			normalizeOutputSchemaObjects(child)
+		}
+	case []map[string]any:
+		for _, child := range value {
+			normalizeOutputSchemaObjects(child)
+		}
+	}
 }
 
 // buildMessageRequest converts an ADK [model.LLMRequest] into an Anthropic
@@ -92,22 +233,20 @@ func buildMessageRequest(req *model.LLMRequest, modelName string, stream bool, c
 		}
 
 		// Response schema / structured output.
-		if cfg.ResponseSchema != nil {
-			mr.OutputConfig = &outputConfig{
-				Format:     "json",
-				JSONSchema: schemaToJSONSchema(cfg.ResponseSchema),
-			}
-		} else if cfg.ResponseJsonSchema != nil {
-			schemaMap, err := jsonutil.NormalizeSchema(cfg.ResponseJsonSchema)
+		if err := validateOutputFormatConfig(cfg); err != nil {
+			return nil, err
+		}
+		if cfg.ResponseSchema != nil || cfg.ResponseJsonSchema != nil {
+			schemaMap, err := buildOutputFormatSchema(cfg)
 			if err != nil {
-				return nil, fmt.Errorf("anthropic: response json schema: %w", err)
+				return nil, err
 			}
 			mr.OutputConfig = &outputConfig{
-				Format:     "json",
-				JSONSchema: schemaMap,
+				Format: &outputFormat{
+					Type:   "json_schema",
+					Schema: schemaMap,
+				},
 			}
-		} else if cfg.ResponseMIMEType == "application/json" {
-			mr.OutputConfig = &outputConfig{Format: "json"}
 		}
 
 		// Tools.

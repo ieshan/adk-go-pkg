@@ -178,6 +178,13 @@ func (m *openaiModel) Name() string {
 	return m.model
 }
 
+// Capabilities reports the model capabilities supported by the OpenAI APIs.
+// Both Chat Completions and Responses accept native structured output together
+// with tools in one request.
+func (m *openaiModel) Capabilities() model.Capabilities {
+	return model.Capabilities{AcceptsOutputSchemaAndTools: true}
+}
+
 // GenerateContent sends the request to the OpenAI endpoint and yields
 // [model.LLMResponse] values. It satisfies the [model.LLM] interface.
 //
@@ -299,3 +306,6 @@ func (m *openaiModel) setHeaders(httpReq *http.Request) {
 		httpReq.Header.Set(k, v)
 	}
 }
+
+// Compile-time interface check.
+var _ model.LLM = (*openaiModel)(nil)

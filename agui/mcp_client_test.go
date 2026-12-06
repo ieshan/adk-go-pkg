@@ -309,6 +309,9 @@ func TestMCPHTTPClient_FollowsSameOriginRedirect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	if resp == nil {
+		t.Fatal("got nil response with nil error")
+	}
 	_ = resp.Body.Close()
 	if !sawHeader {
 		t.Error("same-origin redirect target did not receive custom headers")

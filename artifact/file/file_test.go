@@ -10,6 +10,7 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/ieshan/adk-go-pkg/artifact/file"
 	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/genai"
@@ -157,7 +158,7 @@ func TestSave_BinaryContent(t *testing.T) {
 }
 
 // TestLoad_LatestVersion saves 3 versions and verifies that loading without
-// specifying a version (Version == 0) returns the latest content.
+// specifying a version (nil) returns the latest content.
 func TestLoad_LatestVersion(t *testing.T) {
 	svc := newService(t)
 
@@ -170,7 +171,7 @@ func TestLoad_LatestVersion(t *testing.T) {
 		UserID:    testUser,
 		SessionID: testSession,
 		FileName:  "doc.txt",
-		// Version == 0 means "latest"
+		// nil Version means "latest"
 	})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -197,7 +198,7 @@ func TestLoad_SpecificVersion(t *testing.T) {
 		UserID:    testUser,
 		SessionID: testSession,
 		FileName:  "doc.txt",
-		Version:   1,
+		Version:   new(int64(1)),
 	})
 	if err != nil {
 		t.Fatalf("Load(version=1): %v", err)
@@ -499,7 +500,7 @@ func TestPathSegmentValidation(t *testing.T) {
 }
 
 // TestGetArtifactVersion_Latest verifies that GetArtifactVersion returns
-// metadata for the latest version when Version is 0.
+// metadata for the latest version when Version is nil.
 func TestGetArtifactVersion_Latest(t *testing.T) {
 	svc := newService(t)
 	ctx := context.Background()
@@ -527,13 +528,12 @@ func TestGetArtifactVersion_Latest(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Get latest version (Version: 0)
+	// Get latest version (nil Version)
 	resp, err := svc.GetArtifactVersion(ctx, &artifact.GetArtifactVersionRequest{
 		AppName:   testApp,
 		UserID:    testUser,
 		SessionID: testSession,
 		FileName:  "test.txt",
-		Version:   0,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -559,25 +559,17 @@ func TestGetArtifactVersion_SpecificVersion(t *testing.T) {
 	svc := newService(t)
 	ctx := context.Background()
 
-	// Save a version
-	_, err := svc.Save(ctx, &artifact.SaveRequest{
-		AppName:   testApp,
-		UserID:    testUser,
-		SessionID: testSession,
-		FileName:  "test.txt",
-		Part:      &genai.Part{Text: "version 0"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Save two versions so explicit version zero is distinguishable from latest.
+	saveText(t, svc, "test.txt", "version 0")
+	saveText(t, svc, "test.txt", "version 1")
 
-	// Get specific version 0
+	// Get specific version 0.
 	resp, err := svc.GetArtifactVersion(ctx, &artifact.GetArtifactVersionRequest{
 		AppName:   testApp,
 		UserID:    testUser,
 		SessionID: testSession,
 		FileName:  "test.txt",
-		Version:   0,
+		Version:   new(int64(0)),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -599,7 +591,6 @@ func TestGetArtifactVersion_NotFound(t *testing.T) {
 		UserID:    testUser,
 		SessionID: testSession,
 		FileName:  "nonexistent.txt",
-		Version:   0,
 	})
 	if err == nil {
 		t.Fatal("got nil error, want error for non-existent artifact")
@@ -617,10 +608,349 @@ func TestGetArtifactVersion_InvalidFileName(t *testing.T) {
 		UserID:    testUser,
 		SessionID: testSession,
 		FileName:  "../secret.txt",
-		Version:   0,
 	})
 	if err == nil {
 		t.Fatal("got nil error, want error for path traversal filename")
+	}
+}
+
+// TestLoad_ExplicitZeroVersion verifies that explicit version zero loads the
+// first version instead of acting as a latest-version sentinel.
+func TestLoad_ExplicitZeroVersion(t *testing.T) {
+	svc := newService(t)
+
+	saveText(t, svc, "doc.txt", "version 0 text")
+	saveText(t, svc, "doc.txt", "version 1 text")
+
+	resp, err := svc.Load(context.Background(), &artifact.LoadRequest{
+		AppName:   testApp,
+		UserID:    testUser,
+		SessionID: testSession,
+		FileName:  "doc.txt",
+		Version:   new(int64(0)),
+	})
+	if err != nil {
+		t.Fatalf("Load(version=0): %v", err)
+	}
+	if resp.Part.Text != "version 0 text" {
+		t.Errorf("Load(version=0) text = %q, want %q", resp.Part.Text, "version 0 text")
+	}
+}
+
+// TestLoad_VersionNotFound verifies that negative and missing positive
+// versions return fs.ErrNotExist.
+func TestLoad_VersionNotFound(t *testing.T) {
+	svc := newService(t)
+	saveText(t, svc, "doc.txt", "version 0 text")
+	saveText(t, svc, "doc.txt", "version 1 text")
+
+	for _, version := range []int64{-1, 2, 99} {
+		t.Run(fmt.Sprintf("version %d", version), func(t *testing.T) {
+			_, err := svc.Load(context.Background(), &artifact.LoadRequest{
+				AppName:   testApp,
+				UserID:    testUser,
+				SessionID: testSession,
+				FileName:  "doc.txt",
+				Version:   new(version),
+			})
+			if !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("Load(version=%d) error = %v, want fs.ErrNotExist", version, err)
+			}
+		})
+	}
+}
+
+// TestDelete_SpecificVersion verifies that deleting one version removes only
+// that version and latest resolution falls back to the highest remaining
+// version.
+func TestDelete_SpecificVersion(t *testing.T) {
+	svc := newService(t)
+
+	saveText(t, svc, "doc.txt", "version 0")
+	saveText(t, svc, "doc.txt", "version 1")
+	saveText(t, svc, "doc.txt", "version 2")
+
+	if err := svc.Delete(context.Background(), &artifact.DeleteRequest{
+		AppName:   testApp,
+		UserID:    testUser,
+		SessionID: testSession,
+		FileName:  "doc.txt",
+		Version:   new(int64(2)),
+	}); err != nil {
+		t.Fatalf("Delete(version=2): %v", err)
+	}
+
+	latest, err := svc.Load(context.Background(), &artifact.LoadRequest{
+		AppName:   testApp,
+		UserID:    testUser,
+		SessionID: testSession,
+		FileName:  "doc.txt",
+	})
+	if err != nil {
+		t.Fatalf("Load(latest): %v", err)
+	}
+	if latest.Part.Text != "version 1" {
+		t.Errorf("Load(latest) text = %q, want %q", latest.Part.Text, "version 1")
+	}
+	_, err = svc.Load(context.Background(), &artifact.LoadRequest{
+		AppName:   testApp,
+		UserID:    testUser,
+		SessionID: testSession,
+		FileName:  "doc.txt",
+		Version:   new(int64(2)),
+	})
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Load(deleted version=2) error = %v, want fs.ErrNotExist", err)
+	}
+}
+
+// TestDelete_VersionZero verifies that explicit version zero deletes only the
+// first version, not the whole artifact.
+func TestDelete_VersionZero(t *testing.T) {
+	svc := newService(t)
+
+	saveText(t, svc, "doc.txt", "version 0")
+	saveText(t, svc, "doc.txt", "version 1")
+
+	if err := svc.Delete(context.Background(), &artifact.DeleteRequest{
+		AppName:   testApp,
+		UserID:    testUser,
+		SessionID: testSession,
+		FileName:  "doc.txt",
+		Version:   new(int64(0)),
+	}); err != nil {
+		t.Fatalf("Delete(version=0): %v", err)
+	}
+	_, err := svc.Load(context.Background(), &artifact.LoadRequest{
+		AppName:   testApp,
+		UserID:    testUser,
+		SessionID: testSession,
+		FileName:  "doc.txt",
+		Version:   new(int64(0)),
+	})
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Load(deleted version=0) error = %v, want fs.ErrNotExist", err)
+	}
+	latest, err := svc.Load(context.Background(), &artifact.LoadRequest{
+		AppName:   testApp,
+		UserID:    testUser,
+		SessionID: testSession,
+		FileName:  "doc.txt",
+	})
+	if err != nil {
+		t.Fatalf("Load(latest): %v", err)
+	}
+	if latest.Part.Text != "version 1" {
+		t.Errorf("Load(latest) text = %q, want %q", latest.Part.Text, "version 1")
+	}
+}
+
+// TestSave_AfterVersionDelete verifies versions are never renumbered: after a
+// gap is created, Save allocates max(existing)+1 rather than filling the gap.
+func TestSave_AfterVersionDelete(t *testing.T) {
+	svc := newService(t)
+
+	saveText(t, svc, "doc.txt", "version 0")
+	saveText(t, svc, "doc.txt", "version 1")
+	saveText(t, svc, "doc.txt", "version 2")
+	if err := svc.Delete(context.Background(), &artifact.DeleteRequest{
+		AppName:   testApp,
+		UserID:    testUser,
+		SessionID: testSession,
+		FileName:  "doc.txt",
+		Version:   new(int64(1)),
+	}); err != nil {
+		t.Fatalf("Delete(version=1): %v", err)
+	}
+
+	resp := saveText(t, svc, "doc.txt", "version 3")
+	if resp.Version != 3 {
+		t.Errorf("Save() version = %d, want 3", resp.Version)
+	}
+	versions, err := svc.Versions(context.Background(), &artifact.VersionsRequest{
+		AppName:   testApp,
+		UserID:    testUser,
+		SessionID: testSession,
+		FileName:  "doc.txt",
+	})
+	if err != nil {
+		t.Fatalf("Versions(): %v", err)
+	}
+	want := []int64{0, 2, 3}
+	if len(versions.Versions) != len(want) {
+		t.Fatalf("Versions() = %v, want %v", versions.Versions, want)
+	}
+	for i := range want {
+		if versions.Versions[i] != want[i] {
+			t.Errorf("Versions()[%d] = %d, want %d", i, versions.Versions[i], want[i])
+		}
+	}
+}
+
+// TestDelete_FinalVersionRemovesArtifactFromList verifies deleting the last
+// remaining version removes the artifact from List and makes latest loads fail.
+func TestDelete_FinalVersionRemovesArtifactFromList(t *testing.T) {
+	svc := newService(t)
+	saveText(t, svc, "doc.txt", "version 0")
+
+	if err := svc.Delete(context.Background(), &artifact.DeleteRequest{
+		AppName:   testApp,
+		UserID:    testUser,
+		SessionID: testSession,
+		FileName:  "doc.txt",
+		Version:   new(int64(0)),
+	}); err != nil {
+		t.Fatalf("Delete(version=0): %v", err)
+	}
+	list, err := svc.List(context.Background(), &artifact.ListRequest{
+		AppName:   testApp,
+		UserID:    testUser,
+		SessionID: testSession,
+	})
+	if err != nil {
+		t.Fatalf("List(): %v", err)
+	}
+	for _, name := range list.FileNames {
+		if name == "doc.txt" {
+			t.Errorf("List() contains %q after deleting final version", name)
+		}
+	}
+	_, err = svc.Load(context.Background(), &artifact.LoadRequest{
+		AppName:   testApp,
+		UserID:    testUser,
+		SessionID: testSession,
+		FileName:  "doc.txt",
+	})
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Load(latest) error = %v, want fs.ErrNotExist", err)
+	}
+}
+
+// TestDelete_SpecificVersionUserScoped verifies per-version deletion for
+// artifacts in the user-scoped namespace.
+func TestDelete_SpecificVersionUserScoped(t *testing.T) {
+	svc := newService(t)
+	saveText(t, svc, "user:shared.txt", "version 0")
+	saveText(t, svc, "user:shared.txt", "version 1")
+
+	if err := svc.Delete(context.Background(), &artifact.DeleteRequest{
+		AppName:   testApp,
+		UserID:    testUser,
+		SessionID: testSession,
+		FileName:  "user:shared.txt",
+		Version:   new(int64(1)),
+	}); err != nil {
+		t.Fatalf("Delete(user-scoped version=1): %v", err)
+	}
+	latest, err := svc.Load(context.Background(), &artifact.LoadRequest{
+		AppName:   testApp,
+		UserID:    testUser,
+		SessionID: testSession,
+		FileName:  "user:shared.txt",
+	})
+	if err != nil {
+		t.Fatalf("Load(user-scoped latest): %v", err)
+	}
+	if latest.Part.Text != "version 0" {
+		t.Errorf("Load(user-scoped latest) text = %q, want %q", latest.Part.Text, "version 0")
+	}
+}
+
+// TestDelete_MissingSpecificVersion verifies that deleting a missing version
+// is an idempotent no-op.
+func TestDelete_MissingSpecificVersion(t *testing.T) {
+	svc := newService(t)
+	saveText(t, svc, "doc.txt", "version 0")
+
+	if err := svc.Delete(context.Background(), &artifact.DeleteRequest{
+		AppName:   testApp,
+		UserID:    testUser,
+		SessionID: testSession,
+		FileName:  "doc.txt",
+		Version:   new(int64(99)),
+	}); err != nil {
+		t.Errorf("Delete(missing version=99) error = %v, want nil", err)
+	}
+}
+
+// TestGetArtifactVersion_VersionNotFound verifies negative and missing
+// positive versions return fs.ErrNotExist.
+func TestGetArtifactVersion_VersionNotFound(t *testing.T) {
+	svc := newService(t)
+	saveText(t, svc, "doc.txt", "version 0")
+
+	for _, version := range []int64{-1, 1, 99} {
+		t.Run(fmt.Sprintf("version %d", version), func(t *testing.T) {
+			_, err := svc.GetArtifactVersion(context.Background(), &artifact.GetArtifactVersionRequest{
+				AppName:   testApp,
+				UserID:    testUser,
+				SessionID: testSession,
+				FileName:  "doc.txt",
+				Version:   new(version),
+			})
+			if !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("GetArtifactVersion(version=%d) error = %v, want fs.ErrNotExist", version, err)
+			}
+		})
+	}
+}
+
+// TestSave_CustomMetadata verifies caller metadata is persisted with each
+// version and non-string values are converted to strings as required by the
+// artifact.Service contract.
+func TestSave_CustomMetadata(t *testing.T) {
+	svc := newService(t)
+
+	_, err := svc.Save(context.Background(), &artifact.SaveRequest{
+		AppName:   testApp,
+		UserID:    testUser,
+		SessionID: testSession,
+		FileName:  "doc.txt",
+		Part:      &genai.Part{Text: "content"},
+		CustomMetadata: map[string]any{
+			"owner":   "alice",
+			"version": 42,
+			"public":  true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Save(): %v", err)
+	}
+	got, err := svc.GetArtifactVersion(context.Background(), &artifact.GetArtifactVersionRequest{
+		AppName:   testApp,
+		UserID:    testUser,
+		SessionID: testSession,
+		FileName:  "doc.txt",
+		Version:   new(int64(0)),
+	})
+	if err != nil {
+		t.Fatalf("GetArtifactVersion(version=0): %v", err)
+	}
+	want := map[string]any{"owner": "alice", "version": "42", "public": "true"}
+	if diff := cmp.Diff(want, got.ArtifactVersion.CustomMetadata); diff != "" {
+		t.Errorf("CustomMetadata diff (-want +got):\n%s", diff)
+	}
+}
+
+// TestGetArtifactVersion_EmptyCustomMetadata verifies the returned metadata
+// map is non-nil even when no custom metadata was saved.
+func TestGetArtifactVersion_EmptyCustomMetadata(t *testing.T) {
+	svc := newService(t)
+	saveText(t, svc, "doc.txt", "content")
+	got, err := svc.GetArtifactVersion(context.Background(), &artifact.GetArtifactVersionRequest{
+		AppName:   testApp,
+		UserID:    testUser,
+		SessionID: testSession,
+		FileName:  "doc.txt",
+	})
+	if err != nil {
+		t.Fatalf("GetArtifactVersion(): %v", err)
+	}
+	if got.ArtifactVersion.CustomMetadata == nil {
+		t.Error("CustomMetadata = nil, want non-nil empty map")
+	}
+	if len(got.ArtifactVersion.CustomMetadata) != 0 {
+		t.Errorf("CustomMetadata = %v, want empty", got.ArtifactVersion.CustomMetadata)
 	}
 }
 

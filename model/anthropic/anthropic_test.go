@@ -386,7 +386,7 @@ func TestGenerateContent_ToolUseResponse(t *testing.T) {
 }
 
 // TestGenerateContent_StructuredOutput captures the request body to verify
-// ResponseSchema maps to output_config with format "json" and json_schema.
+// ResponseSchema maps to output_config.format as a json_schema object.
 func TestGenerateContent_StructuredOutput(t *testing.T) {
 	t.Parallel()
 	var capturedBody map[string]any
@@ -433,11 +433,18 @@ func TestGenerateContent_StructuredOutput(t *testing.T) {
 	if !ok {
 		t.Fatal("got non-map output_config, want map")
 	}
-	if outCfg["format"] != "json" {
-		t.Errorf("format: got %v, want %q", outCfg["format"], "json")
+	format, ok := outCfg["format"].(map[string]any)
+	if !ok {
+		t.Fatalf("output_config.format: got %T, want object", outCfg["format"])
 	}
-	if _, hasSchema := outCfg["json_schema"]; !hasSchema {
-		t.Errorf("got no json_schema in output_config, want it present")
+	if format["type"] != "json_schema" {
+		t.Errorf("format.type: got %v, want %q", format["type"], "json_schema")
+	}
+	if _, hasSchema := format["schema"]; !hasSchema {
+		t.Errorf("got no schema in output_config.format, want it present")
+	}
+	if _, wrongShape := outCfg["json_schema"]; wrongShape {
+		t.Errorf("got top-level json_schema in output_config, want schema nested under format")
 	}
 }
 
@@ -932,5 +939,18 @@ func TestGenerateContent_Non2xxErrorBodyClose(t *testing.T) {
 	}
 	if !found500 {
 		t.Errorf("second errors: got %v, want an HTTPError with status 500", errs2)
+	}
+}
+
+// TestNew_Capabilities verifies that Anthropic models advertise native
+// output-schema-plus-tools support.
+func TestNew_Capabilities(t *testing.T) {
+	t.Parallel()
+	m, err := anthropic.New(anthropic.Config{Model: "claude-sonnet-4", APIKey: "test-key"})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if got := m.Capabilities(); !got.AcceptsOutputSchemaAndTools {
+		t.Errorf("Capabilities().AcceptsOutputSchemaAndTools = false, want true")
 	}
 }

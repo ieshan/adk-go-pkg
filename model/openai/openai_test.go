@@ -586,3 +586,20 @@ func TestGenerateContent_Non2xxErrorBodyClose(t *testing.T) {
 		t.Errorf("second errors: got %v, want an HTTPError with status 500", errs2)
 	}
 }
+
+// TestNew_Capabilities verifies that both supported OpenAI APIs advertise
+// native output-schema-plus-tools support.
+func TestNew_Capabilities(t *testing.T) {
+	t.Parallel()
+	for _, api := range []API{APIChatCompletions, APIResponses} {
+		t.Run(string(api), func(t *testing.T) {
+			m, err := New(Config{Model: "gpt-4o", APIKey: "sk-test", API: api})
+			if err != nil {
+				t.Fatalf("New() error = %v", err)
+			}
+			if got := m.Capabilities(); !got.AcceptsOutputSchemaAndTools {
+				t.Errorf("Capabilities().AcceptsOutputSchemaAndTools = false, want true")
+			}
+		})
+	}
+}
